@@ -1,8 +1,9 @@
 // events/countingMessageDelete.js
-// If someone counts correctly and then deletes their message to mess up
-// the next person, call them out and tell everyone what the next number is.
+// If someone deletes the last correct count (to mess up the next person),
+// call them out, give them a strike, and tell everyone the next number.
 
 const CountingState = require('../models/CountingState');
+const { recordSabotage, strikeLine } = require('./countingGame');
 
 module.exports = {
   name: 'messageDelete',
@@ -12,15 +13,15 @@ module.exports = {
     const state = await CountingState.findById('counting_state');
     if (!state || !state.lastMessageId || state.lastMessageId !== message.id) return;
 
-    const offenderId = state.lastUserId;
-
-    // Clear it so this can only trigger once per deleted message
-    state.lastMessageId = null;
+    const culprit = state.lastUserId;
+    state.lastMessageId = null; // only call it out once
     await state.save();
+    if (!culprit) return;
 
-    const channel = message.channel ?? await message.client.channels.fetch(message.channelId).catch(() => null);
-    if (!channel) return;
-
-    await channel.send(`🕵️ <@${offenderId}> deleted their count to purposely mess up the next person! The next number is **${state.currentCount}**.`);
+    const result = await recordSabotage(culprit);
+    await message.channel.send(
+      `🕵️ <@${culprit}> deleted their count to purposely mess up the next person! ` +
+      `The next number is **${state.currentCount}**.\n${strikeLine(culprit, result)}`
+    ).catch(() => {});
   },
 };

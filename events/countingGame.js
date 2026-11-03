@@ -8,6 +8,10 @@
 //   keep the count. The count is paused while they decide.
 // - Every 50 correct counts earns a Save Token (max 3 held).
 // - Milestones (100, 500, then every 1000) get an announcement embed.
+// - Anti-sabotage: busts that look deliberate (way-off numbers, joke numbers,
+//   3+ busts in 24h, deleting/editing a count) earn a strike and a call-out.
+//   The count is NOT reset - it stays where it was. 3 strikes in 24h locks the
+//   person out of counting for 1 hour.
 
 const {
   ActionRowBuilder,
@@ -26,6 +30,14 @@ const SAVE_WINDOW_MS = 30_000; // time to use a token after busting
 
 // Only digits, + - * / . and whitespace are allowed - anything else means
 // it's not a math expression at all, so we just ignore the message.
+// Anti-sabotage settings
+const WINDOW_MS = 24 * 60 * 60 * 1000;  // how long busts/strikes are remembered
+const REPEAT_BUST_LIMIT = 3;            // this many busts in the window = suspicious
+const STRIKES_FOR_LOCKOUT = 3;          // strikes in the window before a lockout
+const LOCKOUT_MS = 60 * 60 * 1000;      // 1 hour
+const TROLL_NUMBERS = new Set([67, 69, 420, 666, 1337, 6969]);
+const lockoutNoticeAt = new Map();      // userId -> last time we posted the "you're locked out" notice
+
 const SAFE_MATH_PATTERN = /^[0-9+\-*/.\s]+$/;
 
 // Set while a bust is waiting on the 30s Save Token decision.
@@ -73,6 +85,56 @@ async function getStats(userId) {
   return stats;
 }
 
+function sortedDigits(n) {
+  return String(Math.abs(n)).split('').sort().join('');
+}
+
+// A near-miss or swapped digits (e.g. 45 instead of 54) is a normal human mistake.
+function isTypoLike(submitted, expected) {
+  if (!Number.isInteger(submitted) || !Number.isInteger(expected)) return false;
+  if (Math.abs(submitted - expected) <= 2) return true;
+  return sortedDigits(submitted) === sortedDigits(expected);
+}
+
+// Returns a short reason string if the bust looks deliberate, otherwise null.
+function judgeBust({ submitted, expected, isSameUserTwice, recentBustCount }) {
+  if (recentBustCount >= REPEAT_BUST_LIMIT) return `${recentBustCount} busts in 24 hours`;
+  if (isSameUserTwice) return null; // usually just an accident
+  if (!Number.isInteger(submitted)) return null;
+  if (isTypoLike(submitted, expected)) return null;
+  if (TROLL_NUMBERS.has(submitted)) return `joke number`;
+  if (Math.abs(submitted - expected) > Math.max(10, expected * 0.1)) return 'nowhere near the real number';
+  return null;
+}
+
+// Adds a strike (used for suspicious busts, and by the delete/edit watchers).
+// Returns { strikes, lockedOut } so callers can word their message.
+async function recordSabotage(userId) {
+  const stats = await getStats(userId);
+  const now = Date.now();
+
+  stats.sabotageStrikes = (stats.sabotageStrikes || []).filter(t => now - new Date(t).getTime() < WINDOW_MS);
+  stats.sabotageStrikes.push(new Date(now));
+  stats.totalSabotage = (stats.totalSabotage || 0) + 1;
+
+  let lockedOut = false;
+  let strikes = stats.sabotageStrikes.length;
+  if (strikes >= STRIKES_FOR_LOCKOUT) {
+    stats.cooldownUntil = new Date(now + LOCKOUT_MS);
+    stats.sabotageStrikes = [];
+    lockedOut = true;
+    strikes = STRIKES_FOR_LOCKOUT;
+  }
+  await stats.save();
+  return { strikes, lockedOut };
+}
+
+function strikeLine(userId, { strikes, lockedOut }) {
+  return lockedOut
+    ? `🚫 ${STRIKES_FOR_LOCKOUT} strikes in 24 hours — <@${userId}> is locked out of counting for **1 hour**.`
+    : `Strike **${strikes}/${STRIKES_FOR_LOCKOUT}** — ${STRIKES_FOR_LOCKOUT} in 24 hours means a 1 hour lockout.`;
+}
+
 module.exports = {
   name: 'messageCreate',
   async execute(message) {
@@ -82,6 +144,20 @@ module.exports = {
 
     const submittedNumber = tryEvaluateMath(message.content);
     if (submittedNumber === null) return; // not a math expression at all, ignore
+
+    // Locked out for sabotage? Quietly remove their counts for the duration.
+    const sender = await CountingStats.findOne({ userId: message.author.id });
+    if (sender && sender.cooldownUntil && new Date(sender.cooldownUntil).getTime() > Date.now()) {
+      await message.delete().catch(() => {});
+      const last = lockoutNoticeAt.get(message.author.id) || 0;
+      if (Date.now() - last > 60_000) {
+        lockoutNoticeAt.set(message.author.id, Date.now());
+        const mins = Math.ceil((new Date(sender.cooldownUntil).getTime() - Date.now()) / 60000);
+        const notice = await message.channel.send(`🚫 <@${message.author.id}> you're locked out of counting for **${mins}** more minute${mins === 1 ? '' : 's'}.`).catch(() => null);
+        if (notice) setTimeout(() => notice.delete().catch(() => {}), 8000);
+      }
+      return;
+    }
 
     // Load persisted state (creates it if this is the very first run)
     let state = await CountingState.findById('counting_state');
@@ -97,11 +173,13 @@ module.exports = {
       return;
     }
 
-    await handleBust(message, state, isSameUserTwice);
+    await handleBust(message, state, isSameUserTwice, submittedNumber);
   },
 
   // Shared with the edit/delete watchers and /countstats
   tryEvaluateMath,
+  recordSabotage,
+  strikeLine,
   TOKEN_EVERY,
   MAX_TOKENS,
 };
@@ -177,14 +255,34 @@ async function announceMilestone(channel, state, number) {
   await channel.send({ embeds: [embed] }).catch(() => {});
 }
 
-async function handleBust(message, state, isSameUserTwice) {
+async function handleBust(message, state, isSameUserTwice, submittedNumber) {
   pendingBust = { userId: message.author.id };
   let waitingOnSave = false;
 
   try {
     await message.react('❌').catch(() => {});
 
+    // Remember this bust, then decide whether it looks deliberate
     const stats = await getStats(message.author.id);
+    const now = Date.now();
+    stats.recentBusts = (stats.recentBusts || []).filter(t => now - new Date(t).getTime() < WINDOW_MS);
+    stats.recentBusts.push(new Date(now));
+    await stats.save();
+
+    const verdict = judgeBust({
+      submitted: submittedNumber,
+      expected: state.currentCount,
+      isSameUserTwice,
+      recentBustCount: stats.recentBusts.length,
+    });
+
+    if (verdict) {
+      await message.react('🚩').catch(() => {});
+      const result = await recordSabotage(message.author.id);
+      await rejectSabotage(message, verdict, result);
+      return;
+    }
+
     if (stats.saveTokens > 0) {
       await offerSave(message, state, isSameUserTwice);
       waitingOnSave = true; // the collector clears pendingBust when it ends
@@ -197,6 +295,27 @@ async function handleBust(message, state, isSameUserTwice) {
   } finally {
     if (!waitingOnSave) pendingBust = null;
   }
+}
+
+// Sabotage: call them out and leave the count exactly where it was.
+async function rejectSabotage(message, verdict, result) {
+  const userId = message.author.id;
+
+  const state = await CountingState.findById('counting_state');
+  const next = state ? state.currentCount : 1;
+
+  await message.channel.send(
+    `🚨 <@${userId}> tried to sabotage the count, according to our systems (${verdict}).\n` +
+    `Nice try — the count is unchanged. The next number is still **${next}**.\n` +
+    strikeLine(userId, result)
+  ).catch(() => {});
+
+  const stats = await getStats(userId);
+  stats.ruinCount = (stats.ruinCount || 0) + 1;
+  stats.currentStreak = 0;
+  await stats.save();
+
+  await transferBadgeRole(message);
 }
 
 async function offerSave(message, state, isSameUserTwice) {
@@ -268,7 +387,7 @@ async function offerSave(message, state, isSameUserTwice) {
 }
 
 // The "real" bust: reset the count, record the high score, update stats, move the badge role
-async function finalizeBust(message, isSameUserTwice) {
+async function finalizeBust(message, isSameUserTwice, extraLines = []) {
   const userId = message.author.id;
 
   const state = await CountingState.findById('counting_state');
@@ -286,7 +405,7 @@ async function finalizeBust(message, isSameUserTwice) {
   state.runContributions = [];
   await state.save();
 
-  const lines = [`❌ Busted, <@${userId}> — ${bustReason(isSameUserTwice, expectedNumber)}`];
+  const lines = [`❌ Busted, <@${userId}> — ${bustReason(isSameUserTwice, expectedNumber)}`, ...extraLines];
   if (reached > 0) {
     lines.push(`💥 You lost it at **${reached}**.`);
     lines.push(

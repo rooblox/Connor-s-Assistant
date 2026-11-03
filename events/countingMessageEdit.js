@@ -1,9 +1,10 @@
 // events/countingMessageEdit.js
 // If someone counts correctly and then EDITS their message to a different
 // number to mess up the next person, call them out - same as deleting.
+// They also get a sabotage strike (3 in 24h = 1 hour lockout).
 
 const CountingState = require('../models/CountingState');
-const { tryEvaluateMath } = require('./countingGame');
+const { tryEvaluateMath, recordSabotage, strikeLine } = require('./countingGame');
 
 module.exports = {
   name: 'messageUpdate',
@@ -33,10 +34,17 @@ module.exports = {
     // Clear it so this can only trigger once per message
     state.lastMessageId = null;
     await state.save();
+    if (!offenderId) return;
+
+    // Sabotage strike
+    const result = await recordSabotage(offenderId);
 
     const channel = newMessage.channel ?? await newMessage.client.channels.fetch(newMessage.channelId).catch(() => null);
     if (!channel) return;
 
-    await channel.send(`✏️ <@${offenderId}> edited their count to purposely mess up the next person! The next number is **${state.currentCount}**.`);
+    await channel.send(
+      `✏️ <@${offenderId}> edited their count to purposely mess up the next person! The next number is **${state.currentCount}**.\n` +
+      strikeLine(offenderId, result)
+    );
   },
 };

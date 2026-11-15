@@ -3,13 +3,6 @@ const fs = require('fs');
 const path = require('path');
 const { Client, GatewayIntentBits, Collection, Partials } = require('discord.js');
 const mongoose = require('mongoose');
-const { Player } = require('discord-player');
-const { DefaultExtractors } = require('@discord-player/extractor');
-const { YoutubeiExtractor } = require('discord-player-youtubei');
-
-// Point discord-player at the ffmpeg binary bundled by ffmpeg-static,
-// so nobody needs to install ffmpeg system-wide.
-process.env.FFMPEG_PATH = require('ffmpeg-static');
 
 // --- Connect to MongoDB ---
 mongoose.connect(process.env.MONGODB_URI)
@@ -22,75 +15,10 @@ mongoose.connect(process.env.MONGODB_URI)
 const client = new Client({
   intents: [
     GatewayIntentBits.Guilds,            // needed for basically everything (slash commands, roles, etc)
-    GatewayIntentBits.GuildMessages,      // needed to see messages (counting game, rival bot watcher)
+    GatewayIntentBits.GuildMessages,      // needed to see messages (counting game, chat commands)
     GatewayIntentBits.MessageContent,     // needed to read message TEXT content (must also be enabled in Dev Portal)
-    GatewayIntentBits.GuildVoiceStates,   // needed for music playback
   ],
   partials: [Partials.Message, Partials.Channel],
-});
-
-// --- Music player setup ---
-// The Player is the engine that handles voice connections, queues, and audio.
-// We attach it to the client so any command/event can reach it via client.player
-const player = new Player(client);
-client.player = player;
-
-// Load extractors - these know how to resolve YouTube/Spotify/SoundCloud links
-// into actually playable audio streams
-(async () => {
-  await player.extractors.loadMulti(DefaultExtractors);
-
-  // Swap the default YouTube extractor for a more reliable one - the
-  // built-in one often gets blocked by YouTube's bot detection when
-  // running on cloud hosts like Railway (datacenter IPs get flagged).
-  player.extractors.unregister('com.discord-player.youtubeext');
-  await player.extractors.register(YoutubeiExtractor, {});
-
-  console.log('[music] Extractors loaded.');
-})();
-
-// Turn on discord-player's internal debug logs to see exactly what
-// happens during stream extraction/playback
-player.on('debug', (message) => {
-  console.log(`[player debug] ${message}`);
-});
-player.events.on('debug', (queue, message) => {
-  console.log(`[queue debug] ${message}`);
-});
-
-// Log any playback errors so we can actually see what's going wrong
-player.events.on('error', (queue, error) => {
-  console.error(`[music] General player error in guild ${queue.guild.id}:`, error);
-});
-player.events.on('playerError', (queue, error) => {
-  console.error(`[music] Player error while streaming in guild ${queue.guild.id}:`, error);
-});
-
-let trackStartTimes = new Map();
-
-player.events.on('playerStart', (queue, track) => {
-  trackStartTimes.set(queue.guild.id, Date.now());
-  console.log(`[music] Started playing: ${track.title} (expected duration: ${track.duration}) in guild ${queue.guild.id}`);
-});
-player.events.on('playerFinish', (queue, track) => {
-  const startedAt = trackStartTimes.get(queue.guild.id);
-  const actualSeconds = startedAt ? ((Date.now() - startedAt) / 1000).toFixed(1) : 'unknown';
-  console.log(`[music] Finished playing: ${track.title} after ${actualSeconds}s (expected: ${track.duration}) in guild ${queue.guild.id}`);
-});
-player.events.on('playerSkip', (queue, track) => {
-  console.log(`[music] Track skipped/failed: ${track.title} in guild ${queue.guild.id}`);
-});
-player.events.on('emptyQueue', (queue) => {
-  console.log(`[music] Queue is now empty in guild ${queue.guild.id}`);
-});
-player.events.on('emptyChannel', (queue) => {
-  console.log(`[music] Voice channel is empty in guild ${queue.guild.id}`);
-});
-player.events.on('disconnect', (queue) => {
-  console.log(`[music] Bot disconnected from voice in guild ${queue.guild.id}`);
-});
-player.events.on('connectionDestroyed', (queue) => {
-  console.log(`[music] Voice connection destroyed in guild ${queue.guild.id}`);
 });
 
 // Collection to hold all our slash commands, keyed by command name

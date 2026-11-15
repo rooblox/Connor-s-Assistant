@@ -27,20 +27,6 @@ module.exports = {
       return;
     }
 
-    // --- Music control panel buttons ---
-    if (interaction.isButton() && interaction.customId.startsWith('music_')) {
-      try {
-        const { handleMusicButton } = require('../music/controlPanel');
-        await handleMusicButton(interaction);
-      } catch (error) {
-        console.error('Error handling music button:', error);
-        if (!interaction.replied && !interaction.deferred) {
-          await interaction.reply({ content: 'Something went wrong with that button.', ephemeral: true }).catch(() => {});
-        }
-      }
-      return;
-    }
-
     // --- Uno buttons and select menus ---
     if (
       (interaction.isButton() || interaction.isStringSelectMenu()) &&

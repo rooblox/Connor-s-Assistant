@@ -44,6 +44,9 @@ const SAFE_MATH_PATTERN = /^[0-9+\-*/.\s]+$/;
 // Counting messages are ignored while this is set.
 let pendingBust = null;
 
+// Counts are processed one at a time through this chain (see execute).
+let countQueue = Promise.resolve();
+
 function tryEvaluateMath(rawContent) {
   // Let people use "x" or "X" as multiplication too
   const normalized = rawContent.trim().replace(/x/gi, '*');
@@ -80,9 +83,12 @@ function bustReason(isSameUserTwice, expectedNumber) {
 }
 
 async function getStats(userId) {
-  let stats = await CountingStats.findOne({ userId });
-  if (!stats) stats = await CountingStats.create({ userId });
-  return stats;
+  // Atomic "find or create" so two messages at once can't create duplicates
+  return CountingStats.findOneAndUpdate(
+    { userId },
+    { $setOnInsert: { userId } },
+    { new: true, upsert: true, setDefaultsOnInsert: true }
+  );
 }
 
 function sortedDigits(n) {
@@ -140,40 +146,17 @@ module.exports = {
   async execute(message) {
     if (message.channel.id !== process.env.COUNTING_CHANNEL_ID) return;
     if (message.author.bot) return;
-    if (pendingBust) return; // count is paused while someone decides on a Save Token
 
     const submittedNumber = tryEvaluateMath(message.content);
     if (submittedNumber === null) return; // not a math expression at all, ignore
 
-    // Locked out for sabotage? Quietly remove their counts for the duration.
-    const sender = await CountingStats.findOne({ userId: message.author.id });
-    if (sender && sender.cooldownUntil && new Date(sender.cooldownUntil).getTime() > Date.now()) {
-      await message.delete().catch(() => {});
-      const last = lockoutNoticeAt.get(message.author.id) || 0;
-      if (Date.now() - last > 60_000) {
-        lockoutNoticeAt.set(message.author.id, Date.now());
-        const mins = Math.ceil((new Date(sender.cooldownUntil).getTime() - Date.now()) / 60000);
-        const notice = await message.channel.send(`🚫 <@${message.author.id}> you're locked out of counting for **${mins}** more minute${mins === 1 ? '' : 's'}.`).catch(() => null);
-        if (notice) setTimeout(() => notice.delete().catch(() => {}), 8000);
-      }
-      return;
-    }
-
-    // Load persisted state (creates it if this is the very first run)
-    let state = await CountingState.findById('counting_state');
-    if (!state) {
-      state = await CountingState.create({ _id: 'counting_state' });
-    }
-
-    const isCorrectNumber = submittedNumber === state.currentCount;
-    const isSameUserTwice = message.author.id === state.lastUserId;
-
-    if (isCorrectNumber && !isSameUserTwice) {
-      await handleCorrectCount(message, state);
-      return;
-    }
-
-    await handleBust(message, state, isSameUserTwice, submittedNumber);
+    // Handle counts strictly one at a time, in the order they arrived. Without
+    // this, a second message can read the count before the first one has been
+    // saved and wrongly get marked as a bust.
+    countQueue = countQueue
+      .then(() => processCount(message, submittedNumber))
+      .catch(error => console.error('[counting] Failed to process a count:', error));
+    return countQueue;
   },
 
   // Shared with the edit/delete watchers and /countstats
@@ -184,9 +167,42 @@ module.exports = {
   MAX_TOKENS,
 };
 
+async function processCount(message, submittedNumber) {
+  if (pendingBust) return; // count is paused while someone decides on a Save Token
+
+  // Locked out for sabotage? Quietly remove their counts for the duration.
+  const sender = await CountingStats.findOne({ userId: message.author.id });
+  if (sender && sender.cooldownUntil && new Date(sender.cooldownUntil).getTime() > Date.now()) {
+    await message.delete().catch(() => {});
+    const last = lockoutNoticeAt.get(message.author.id) || 0;
+    if (Date.now() - last > 60_000) {
+      lockoutNoticeAt.set(message.author.id, Date.now());
+      const mins = Math.ceil((new Date(sender.cooldownUntil).getTime() - Date.now()) / 60000);
+      const notice = await message.channel.send(`🚫 <@${message.author.id}> you're locked out of counting for **${mins}** more minute${mins === 1 ? '' : 's'}.`).catch(() => null);
+      if (notice) setTimeout(() => notice.delete().catch(() => {}), 8000);
+    }
+    return;
+  }
+
+  // Load persisted state (creates it if this is the very first run)
+  let state = await CountingState.findById('counting_state');
+  if (!state) {
+    state = await CountingState.create({ _id: 'counting_state' });
+  }
+
+  const isCorrectNumber = submittedNumber === state.currentCount;
+  const isSameUserTwice = message.author.id === state.lastUserId;
+
+  if (isCorrectNumber && !isSameUserTwice) {
+    await handleCorrectCount(message, state);
+    return;
+  }
+
+  await handleBust(message, state, isSameUserTwice, submittedNumber);
+}
+
 async function handleCorrectCount(message, state) {
   const countedNumber = state.currentCount;
-  await message.react(reactionFor(countedNumber)).catch(() => {});
 
   state.currentCount += 1;
   state.lastUserId = message.author.id;
@@ -200,28 +216,44 @@ async function handleCorrectCount(message, state) {
   } else {
     state.runContributions.push({ userId: message.author.id, count: 1 });
   }
+
+  // Saving the new count is the ONLY thing the next person has to wait for.
   await state.save();
 
-  // Update this user's stats
-  const stats = await getStats(message.author.id);
-  stats.correctCount += 1;
-  stats.currentStreak += 1;
+  // Reaction, stats, tokens and milestones happen in the background so a slow
+  // Discord or database call never holds up the next count.
+  finishCorrectCount(message, state, countedNumber)
+    .catch(error => console.error('[counting] Post-count work failed:', error));
+}
+
+async function finishCorrectCount(message, state, countedNumber) {
+  const userId = message.author.id;
+
+  await message.react(reactionFor(countedNumber)).catch(() => {});
+
+  // Atomic updates so overlapping counts can't overwrite each other
+  const stats = await CountingStats.findOneAndUpdate(
+    { userId },
+    { $inc: { correctCount: 1, currentStreak: 1 } },
+    { new: true, upsert: true, setDefaultsOnInsert: true }
+  );
+
   if (stats.currentStreak > stats.bestStreak) {
-    stats.bestStreak = stats.currentStreak;
+    await CountingStats.updateOne({ userId }, { $max: { bestStreak: stats.currentStreak } });
   }
 
-  let earnedToken = false;
-  if (stats.correctCount % TOKEN_EVERY === 0 && stats.saveTokens < MAX_TOKENS) {
-    stats.saveTokens += 1;
-    earnedToken = true;
-  }
-  await stats.save();
-
-  if (earnedToken) {
-    await message.channel.send(
-      `🛡️ <@${message.author.id}> earned a **Save Token** for hitting ${stats.correctCount} correct counts! ` +
-      `You're holding ${stats.saveTokens}/${MAX_TOKENS}. If you bust the count you'll get 30 seconds to use one.`
-    ).catch(() => {});
+  if (stats.correctCount % TOKEN_EVERY === 0) {
+    const boosted = await CountingStats.findOneAndUpdate(
+      { userId, saveTokens: { $lt: MAX_TOKENS } },
+      { $inc: { saveTokens: 1 } },
+      { new: true }
+    );
+    if (boosted) {
+      await message.channel.send(
+        `🛡️ <@${userId}> earned a **Save Token** for hitting ${stats.correctCount} correct counts! ` +
+        `You're holding ${boosted.saveTokens}/${MAX_TOKENS}. If you bust the count you'll get 30 seconds to use one.`
+      ).catch(() => {});
+    }
   }
 
   if (isMilestone(countedNumber)) {

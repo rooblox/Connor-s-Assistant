@@ -148,7 +148,9 @@ async function onLevelUp(message, p, before, client) {
     }
   }
   if (newRole || p.level % 5 === 0) {
-    await shoutout(client, p.guildId, `🎉 <@${p.userId}> just reached **Level ${p.level}**!${newRole ? ` They unlocked <@&${newRole}>.` : ''}`);
+    // Role shown by name (not a mention), so nobody with that role gets pinged or highlighted
+    const roleName = newRole ? (message.guild.roles.cache.get(newRole)?.name || 'a new role') : null;
+    await shoutout(client, p.guildId, `🎉 <@${p.userId}> just reached **Level ${p.level}**!${roleName ? ` They unlocked the **${roleName}** role.` : ''}`);
   }
 }
 

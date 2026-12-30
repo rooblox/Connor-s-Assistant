@@ -37,7 +37,7 @@ module.exports = {
       await GuildSettings.updateOne({ guildId }, { leaderboardChannelId: ch.id, leaderboardMessageId: null });
       clearSettingsCache(guildId);
       await refreshLeaderboard(interaction.client, guildId);
-      return interaction.editReply(`✅ Leaderboard channel set to ${ch}. The live leaderboard is posted and pinned there. Level-up and streak shoutouts and the Monday Top Chatters card go there too.`);
+      return interaction.editReply(`✅ Leaderboard channel set to ${ch}. The live leaderboard is posted and pinned there. The Monday Top Chatters card goes there too. Level-up and streak shoutouts are posted in chat.`);
     }
     if (sub === 'deadchat') {
       const ch = interaction.options.getChannel('channel');

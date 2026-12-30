@@ -6,6 +6,7 @@
 //                Level roles (set with /chatsetup levelrole) — only the highest one is kept.
 //  🔥 Streaks  — chat at least once a day (New York time) to keep it going.
 //  🏆 Board    — one live message in the leaderboard channel, refreshed every 10 minutes.
+//  🎉 Shoutouts — level-ups (every 5 levels) and streak milestones are replied in the chat itself.
 //  💬 Weekly   — Monday at noon (New York) the Top Chatters card for last week is posted.
 //  💤 Revive   — if the chat channel is quiet for a while during the day, the bot posts a
 //                question; the first 3 people to answer get bonus XP.
@@ -127,7 +128,7 @@ async function processMessage(message, client) {
   if (reviveBonus) message.react('☕').catch(() => {});
   if (p.level > before) await onLevelUp(message, p, before, client).catch(err => console.error('[levels] level-up failed:', err.message));
   else await syncRole(message, p).catch(() => {}); // quietly give roles people already earned (e.g. roles added later)
-  if (streakHit) await shoutout(client, guildId, `🔥 <@${userId}> is on a **${streakHit}-day chat streak**! Keep it going!`).catch(() => {});
+  if (streakHit) await shoutout(message, `🔥 <@${userId}> is on a **${streakHit}-day chat streak**! Keep it going!`).catch(() => {});
 }
 
 async function onLevelUp(message, p, before, client) {
@@ -150,7 +151,7 @@ async function onLevelUp(message, p, before, client) {
   if (newRole || p.level % 5 === 0) {
     // Role shown by name (not a mention), so nobody with that role gets pinged or highlighted
     const roleName = newRole ? (message.guild.roles.cache.get(newRole)?.name || 'a new role') : null;
-    await shoutout(client, p.guildId, `🎉 <@${p.userId}> just reached **Level ${p.level}**!${roleName ? ` They unlocked the **${roleName}** role.` : ''}`);
+    await shoutout(message, `🎉 <@${p.userId}> just reached **Level ${p.level}**!${roleName ? ` They unlocked the **${roleName}** role.` : ''}`);
   }
 }
 
@@ -166,11 +167,10 @@ async function syncRole(message, p) {
   for (const r of roles) if (r.roleId !== top.roleId && member.roles.cache.has(r.roleId)) await member.roles.remove(r.roleId).catch(() => {});
 }
 
-async function shoutout(client, guildId, text) {
-  const settings = await getSettings(guildId);
-  if (!settings.leaderboardChannelId) return;
-  const ch = await client.channels.fetch(settings.leaderboardChannelId).catch(() => null);
-  if (ch?.isTextBased()) await ch.send({ content: text, allowedMentions: { parse: [] } }).catch(() => {});
+// Shoutouts go in the chat where it happened, as a reply to their message — no pings at all
+// (the leaderboard channel is only for the leaderboard and the weekly Top Chatters card)
+async function shoutout(message, text) {
+  await message.reply({ content: text, allowedMentions: { parse: [], repliedUser: false } }).catch(() => {});
 }
 
 // ── Rank lookup for /level ──

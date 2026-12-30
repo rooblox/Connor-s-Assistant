@@ -325,6 +325,7 @@ async function checkDeadChat(client, guildId) {
   }
 }
 
+// Roles older versions of this bot created — now replaced by the server's "Level N" roles
 const DEFAULT_LEVEL_ROLES = [
   { level: 5, name: '☕ Regular', color: 0xC9A27E },
   { level: 15, name: '💜 Café Friend', color: 0xB57BFF },
@@ -368,21 +369,27 @@ async function ensureSetup(client, guildId) {
   }
   if (!settings.deadChatChannelId && mainChat) update.deadChatChannelId = mainChat.id;
 
-  // Level roles — only if none are set up yet (changes made with /chatsetup levelrole are kept).
-  // Reuses roles that already exist with the same name, so restarts never make duplicates.
-  if (!(settings.levelRoles || []).length) {
-    const roles = await guild.roles.fetch().catch(() => null);
-    const made = [];
-    for (const def of DEFAULT_LEVEL_ROLES) {
-      let role = roles?.find(r => r.name === def.name) || null;
-      if (!role) {
-        role = await guild.roles.create({ name: def.name, color: def.color, hoist: false, mentionable: false, reason: 'Chat levels: level reward role' })
-          .catch(err => { console.error(`[levels] could not create role ${def.name} (needs Manage Roles):`, err.message); return null; });
-        if (role) console.log(`[levels] created role ${def.name}`);
+  // Level roles — uses the server's own "Level 5", "Level 10", … "Level 100" roles.
+  // Only fills them in when nothing custom is set (changes made with /chatsetup levelrole are kept).
+  // If the bot made its old ☕ Regular / 💜 Café Friend / 👑 Café Legend roles before, it switches
+  // to the Level roles and deletes those three. Restarts never create or delete anything again.
+  const roles = await guild.roles.fetch().catch(() => null);
+  const levelNamed = roles ? [...roles.values()]
+    .map(r => ({ m: r.name.trim().match(/^level\s*(\d+)$/i), r }))
+    .filter(x => x.m && Number(x.m[1]) >= 5 && Number(x.m[1]) % 5 === 0)
+    .map(x => ({ level: Number(x.m[1]), roleId: x.r.id }))
+    .sort((a, b) => a.level - b.level) : [];
+  const defaultNames = new Set(DEFAULT_LEVEL_ROLES.map(d => d.name));
+  const saved = settings.levelRoles || [];
+  const savedAreOldDefaults = saved.length > 0 && saved.every(x => defaultNames.has(roles?.get(x.roleId)?.name));
+  if (levelNamed.length && (!saved.length || savedAreOldDefaults)) {
+    update.levelRoles = levelNamed;
+    console.log(`[levels] using ${levelNamed.length} existing Level roles (Level ${levelNamed[0].level}–${levelNamed[levelNamed.length - 1].level})`);
+    for (const r of roles.values()) {
+      if (defaultNames.has(r.name)) {
+        await r.delete('Chat levels: replaced by the server\'s Level roles').catch(err => console.error(`[levels] could not delete old role ${r.name}:`, err.message));
       }
-      if (role) made.push({ level: def.level, roleId: role.id });
     }
-    if (made.length) update.levelRoles = made;
   }
   if (Object.keys(update).length) {
     await GuildSettings.updateOne({ guildId }, update);
